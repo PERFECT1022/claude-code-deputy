@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# cc-deputy — run Claude Code headlessly as a disposable "deputy":
+#   whitelisted dirs, git-clean guard, archived artifacts, diff + auto checks.
+#
+# Usage:
+#   cc-deputy --dir <repo> --task "<what to do>" [options]
+#
+# Options:
+#   --mode read|edit|full   read = Read,Grep,Glob (default: edit)
+#                           edit = + Edit,Write (no shell)
+#                           full = + Bash (only when tests/builds are required)
+#   --max-turns N           agentic loop cap (default 20)
+#   --timeout S             wall-clock cap in seconds (default 600)
+#   --tag NAME              label for the artifact dir (default: task)
+#   --verify "CMD"          command run after edit/full, exit code is reported
+#   --allow-dirty           allow a dirty worktree (diff is still archived)
+#   --roots "A:B:C"         colon-separated allowed root dirs (default: $HOME)
+#
+# Artifacts: $CC_DEPUTY_HOME (default ~/.cache/cc-deputy)/<ts>-<tag>/
+#   prompt.txt result.json parse.txt diff.patch status.txt check.log summary.txt
+#
+# Exit code: Claude's exit code, or the --verify exit code when it fails.
+set -uo pipefail
+
+MODE="edit"; MAXTURNS=20; TMO=600; TAG="task"; ALLOW_DIRTY=0; VERIFY=""; DIR=""; TASK=""
+DEFAULT_ROOTS="${CC_DEPUTY_ROOTS:-$HOME}"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dir) DIR="${2:-}"; shift 2 ;;
+    --task) TASK="${2:-}"; shift 2 ;;
+    --mode) MODE="${2:-}"; shift 2 ;;
+    --max-turns) MAXTURNS="${2:-}"; shift 2 ;;
+    --timeout) TMO="${2:-}"; shift 2 ;;
+    --tag) TAG="${2:-}"; shift 2 ;;
+    --verify) VERIFY="${2:-}"; shift 2 ;;
+    --allow-dirty) ALLOW_DIRTY=1; shift ;;
+    --roots) DEFAULT_ROOTS="${2:-}"; shift 2 ;;
+    -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+[ -n "$DIR" ] && [ -n "$TASK" ] || { echo "usage: cc-deputy --dir <repo> --task <text> [--mode read|edit|full]" >&2; exit 2; }
+command -v claude >/dev/null || { echo "claude CLI not found in PATH" >&2; exit 2; }
+DIR=$(cd "$DIR" 2>/dev/null && pwd) || { echo "no such dir: $DIR" >&2; exit 2; }
+
+# 1) directory whitelist
+ok=0
+IFS=':' read -r -a ROOTS <<< "$DEFAULT_ROOTS"
+for r in "${ROOTS[@]}"; do
+  [ -n "$r" ] || continue
+  case "$DIR" in "$r"|"$r"/*) ok=1 ;; esac
+done
+[ "$ok" = 1 ] || { echo "refused: $DIR is outside the allowed roots ($DEFAULT_ROOTS)" >&2; exit 3; }
+
+# 2) tool set per mode
+case "$MODE" in
+  read) TOOLS="Read,Grep,Glob" ;;
+  edit) TOOLS="Read,Edit,Write" ;;
+  full) TOOLS="Read,Edit,Write,Bash" ;;
+  *) echo "--mode must be read|edit|full" >&2; exit 2 ;;
+esac
+
+# 3) write modes need a git repo and (by default) a clean tree, so the diff is meaningful
+if [ "$MODE" != "read" ]; then
+  git -C "$DIR" rev-parse --git-dir >/dev/null 2>&1 || { echo "refused: write mode needs a git repo ($DIR)" >&2; exit 3; }
+  if [ -n "$(git -C "$DIR" status --porcelain)" ] && [ "$ALLOW_DIRTY" != 1 ]; then
+    echo "refused: worktree is dirty; commit/stash first or pass --allow-dirty" >&2
+    git -C "$DIR" status --short | head -5 >&2; exit 3
+  fi
+fi
+
+# 4) artifacts
+OUT="${CC_DEPUTY_HOME:-$HOME/.cache/cc-deputy}/$(date +%Y%m%d-%H%M%S)-${TAG// /_}"
+mkdir -p "$OUT"
+printf '%s\n' "$TASK" > "$OUT/prompt.txt"
+BASE_REV=$(git -C "$DIR" rev-parse --short HEAD 2>/dev/null || echo none)
+echo "dir=$DIR mode=$MODE base=$BASE_REV out=$OUT"
+
+# 5) run
+START=$(date +%s)
+( cd "$DIR" && timeout "$TMO" claude -p "$TASK" --allowedTools "$TOOLS" \
+    --max-turns "$MAXTURNS" --output-format json ) > "$OUT/result.json" 2> "$OUT/stderr.log"
+RC=$?
+END=$(date +%s)
+echo "rc=$RC elapsed=$((END-START))s"
+
+python3 - "$OUT/result.json" > "$OUT/parse.txt" 2>&1 <<'PY'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8", errors="replace"))
+except Exception as e:
+    print("PARSE_FAIL", e); raise SystemExit
+print("is_error=", d.get("is_error"))
+print("subtype=", d.get("subtype"))
+print("num_turns=", d.get("num_turns"))
+print("duration_s=", round((d.get("duration_ms") or 0) / 1000, 1))
+print("cost_usd=", d.get("total_cost_usd"))
+print("--- result ---")
+print(str(d.get("result"))[:2000])
+PY
+cat "$OUT/parse.txt"
+
+# 6) diff + checks
+if [ "$MODE" != "read" ]; then
+  git -C "$DIR" diff > "$OUT/diff.patch" 2>/dev/null
+  git -C "$DIR" status --short > "$OUT/status.txt" 2>/dev/null
+  {
+    echo "== changed files =="; cat "$OUT/status.txt"
+    echo; echo "== diffstat =="; git -C "$DIR" diff --stat | tail -20
+    echo; echo "== syntax checks =="
+    for f in $(git -C "$DIR" diff --name-only); do
+      case "$f" in
+        *.py) python3 -m py_compile "$DIR/$f" 2>&1 && echo "py_ok  $f" || echo "PY_FAIL $f" ;;
+        *.sh) bash -n "$DIR/$f" 2>&1 && echo "sh_ok  $f" || echo "SH_FAIL $f" ;;
+        *.json) python3 -m json.tool "$DIR/$f" >/dev/null 2>&1 && echo "json_ok $f" || echo "JSON_FAIL $f" ;;
+      esac
+    done
+  } > "$OUT/check.log" 2>&1
+  cat "$OUT/check.log"
+  if [ -n "$VERIFY" ]; then
+    echo "== verify: $VERIFY ==" | tee -a "$OUT/check.log"
+    ( cd "$DIR" && bash -c "$VERIFY" ) 2>&1 | tee -a "$OUT/check.log" | tail -20
+    VRC=${PIPESTATUS[0]}
+    echo "verify_rc=$VRC" | tee -a "$OUT/check.log"
+    [ "$VRC" = 0 ] && echo "VERIFY_PASS" || echo "VERIFY_FAIL (see check.log)"
+    RC=$VRC
+  fi
+  find "$DIR" -maxdepth 2 -name __pycache__ -type d -exec rm -rf {} + 2>/dev/null
+  echo "rollback: git -C $DIR checkout -- .   (base $BASE_REV)"
+else
+  echo "read mode: no files touched"
+fi
+
+{
+  echo "task: $TASK"; echo "dir=$DIR mode=$MODE base=$BASE_REV rc=$RC elapsed=$((END-START))s"
+  head -12 "$OUT/parse.txt" 2>/dev/null
+  [ -f "$OUT/check.log" ] && { echo; head -30 "$OUT/check.log"; }
+} > "$OUT/summary.txt"
+echo "summary=$OUT/summary.txt"
+exit "$RC"
